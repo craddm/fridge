@@ -4,9 +4,15 @@ on:
   push:
     branches:
       - main
+    paths: &docs-paths
+      - "docs/**"
+      # Files pulled into the docs via literalinclude
+      - "infra/fridge/isolated-cluster/k8s/argo_workflows/examples/coco/**"
+      - ".github/workflows/docs.yaml"
   pull_request:
     branches:
       - main
+    paths: *docs-paths
   workflow_dispatch:
 
 env:
