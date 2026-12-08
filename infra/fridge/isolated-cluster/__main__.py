@@ -250,6 +250,10 @@ if k8s_environment != K8sEnvironment.K3S:
             config_ns=containerd_config_ns,
             harbor_ca_bundle=access_stack.get_output("harbor_ca_bundle"),
             harbor_fqdn=access_stack.get_output("harbor_fqdn"),
+            # Not exported by access stacks deployed before the robot account
+            # was managed by Pulumi, in which case nodes pull without logging in
+            harbor_robot_username=access_stack.get_output("harbor_robot_username"),
+            harbor_robot_secret=access_stack.get_output("harbor_robot_secret"),
             k8s_environment=k8s_environment,
         ),
         opts=ResourceOptions(
