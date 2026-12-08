@@ -44,6 +44,10 @@ config:
         type: string
         description: Optional URL of a Microsoft Teams Workflows webhook to post alerts to. If unset, alerts are only visible in Alertmanager and Grafana
         secret: true
+  harbor_public_proxy_projects:
+    type: boolean
+    description: Whether anyone can pull through Harbor's proxy-cache projects without logging in. Set to false once the isolated cluster logs in as the robot account
+    default: true
   harbor_fqdn_prefix:
     type: string
     description: FQDN prefix for Harbor
