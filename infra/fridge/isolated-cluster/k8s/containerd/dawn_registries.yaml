@@ -40,16 +40,20 @@ spec:
               rm -f /host/etc/rancher/k3s/harbor-ca.pem
             fi
             # registries.yaml is only read when k3s starts, so it is what persists
-            # the configuration across restarts
-            cp /config/registries.yaml /host/etc/rancher/k3s/registries.yaml
+            # the configuration across restarts. It can hold the Harbor robot
+            # account's credentials, so only root may read it
+            (umask 077 && cp /config/registries.yaml /host/etc/rancher/k3s/registries.yaml)
+            chmod 600 /host/etc/rancher/k3s/registries.yaml
             # containerd re-reads hosts.toml on every pull, so writing the files
             # k3s would generate from registries.yaml applies the configuration
             # immediately, without restarting k3s
             # (dollar signs are doubled in the source template to escape Python's string.Template)
+            # They can hold the robot account's credentials, so only root may read them
             for file in /config/*.hosts.toml; do
               registry=$$(basename "$$file" .hosts.toml)
               mkdir -p "/host/k3s-containerd/certs.d/$$registry"
-              cp "$$file" "/host/k3s-containerd/certs.d/$$registry/hosts.toml"
+              (umask 077 && cp "$$file" "/host/k3s-containerd/certs.d/$$registry/hosts.toml")
+              chmod 600 "/host/k3s-containerd/certs.d/$$registry/hosts.toml"
             done
             echo "Done."
         securityContext:
@@ -93,5 +97,5 @@ spec:
             path: ${k3s_containerd_dir}
             type: Directory
         - name: config
-          configMap:
-            name: ${config_map}
+          secret:
+            secretName: ${secret_name}
