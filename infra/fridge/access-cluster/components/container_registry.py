@@ -1,3 +1,4 @@
+import hashlib
 from pathlib import Path
 from string import Template
 
@@ -37,6 +38,7 @@ from pulumi_kubernetes.networking.v1 import (
     ServiceBackendPortArgs,
 )
 from pulumi_kubernetes.yaml import ConfigGroup
+from pulumi_random import RandomPassword
 
 from .storage_classes import StorageClasses
 
@@ -47,6 +49,11 @@ from enums import (
     TlsEnvironment,
     tls_issuer_names,
 )
+
+# The system robot account the isolated cluster uses to pull images. Harbor adds
+# its robot name prefix, `robot$` by default, to make the user name
+HARBOR_ROBOT_NAME = "fridge"
+HARBOR_ROBOT_USERNAME = f"robot${HARBOR_ROBOT_NAME}"
 
 
 class ContainerRegistryArgs:
@@ -320,6 +327,28 @@ class ContainerRegistry(ComponentResource):
             ),
         )
 
+        # Whether anyone can pull through the proxy-cache projects without logging
+        # in. Only turn this off once every cluster that pulls from Harbor logs in
+        # as the robot account (see ContainerRuntimeConfig in the isolated cluster)
+        public_proxy_projects = args.config.get_bool("harbor_public_proxy_projects")
+        if public_proxy_projects is None:
+            public_proxy_projects = True
+
+        # The robot account's secret is generated here rather than by Harbor, so
+        # that Pulumi knows it and can pass it to the isolated cluster. The config
+        # job sets it as the robot's secret. Harbor requires 8-128 characters
+        # with at least one upper case letter, lower case letter and digit
+        self.robot_secret = RandomPassword(
+            "harbor-robot-secret",
+            length=32,
+            special=False,
+            min_upper=1,
+            min_lower=1,
+            min_numeric=1,
+            opts=child_opts,
+        )
+        self.robot_username = HARBOR_ROBOT_USERNAME
+
         with open("components/scripts/harbor_config.sh", "r") as f:
             config_script = f.read()
 
@@ -353,6 +382,33 @@ class ContainerRegistry(ComponentResource):
             ),
         )
 
+        harbor_robot_secret = Secret(
+            "harbor-robot-secret",
+            metadata=ObjectMetaArgs(
+                name="harbor-robot-credentials",
+                namespace=self.harbor_ns.metadata.name,
+            ),
+            type="Opaque",
+            string_data={
+                "name": HARBOR_ROBOT_NAME,
+                "secret": self.robot_secret.result,
+            },
+            opts=ResourceOptions.merge(
+                child_opts,
+                ResourceOptions(depends_on=[self.harbor_ns]),
+            ),
+        )
+
+        # A Job only runs once, and its pod template can't be changed, so put a
+        # hash of everything the job applies on the template. Any change to the
+        # script, the settings or the robot secret then replaces the job, which
+        # runs it again
+        config_hash = self.robot_secret.result.apply(
+            lambda secret: hashlib.sha256(
+                "\n".join([config_script, str(public_proxy_projects), secret]).encode()
+            ).hexdigest()[:16]
+        )
+
         self.configure_harbor = Job(
             "configure-harbor",
             metadata=ObjectMetaArgs(
@@ -361,9 +417,13 @@ class ContainerRegistry(ComponentResource):
                 labels={"app": "harbor-config-job"},
             ),
             spec=JobSpecArgs(
-                backoff_limit=2,
+                backoff_limit=4,
                 template=PodTemplateSpecArgs(
+                    metadata=ObjectMetaArgs(
+                        annotations={"fridge/config-hash": config_hash},
+                    ),
                     spec=PodSpecArgs(
+                        automount_service_account_token=False,
                         containers=[
                             ContainerArgs(
                                 name="harbor-config-job",
@@ -373,12 +433,21 @@ class ContainerRegistry(ComponentResource):
                                         name="HARBOR_URL",
                                         value="harbor.harbor.svc.cluster.local",
                                     ),
+                                    EnvVarArgs(
+                                        name="PROXY_PROJECTS_PUBLIC",
+                                        value=str(public_proxy_projects).lower(),
+                                    ),
                                 ],
                                 command=["/bin/sh", "/scripts/configure_harbor.sh"],
                                 volume_mounts=[
                                     VolumeMountArgs(
                                         name="harbor-credentials",
                                         mount_path="/run/secrets/harbor",
+                                        read_only=True,
+                                    ),
+                                    VolumeMountArgs(
+                                        name="harbor-robot-credentials",
+                                        mount_path="/run/secrets/harbor-robot",
                                         read_only=True,
                                     ),
                                     VolumeMountArgs(
@@ -405,6 +474,12 @@ class ContainerRegistry(ComponentResource):
                                 },
                             ),
                             VolumeArgs(
+                                name="harbor-robot-credentials",
+                                secret={
+                                    "secret_name": harbor_robot_secret.metadata.name,
+                                },
+                            ),
+                            VolumeArgs(
                                 name="harbor-config-script-volume",
                                 config_map={
                                     "name": harbor_config_script.metadata.name,
@@ -412,12 +487,22 @@ class ContainerRegistry(ComponentResource):
                             ),
                         ],
                         restart_policy="Never",
-                    )
+                    ),
                 ),
             ),
             opts=ResourceOptions.merge(
                 child_opts,
-                ResourceOptions(depends_on=[self.harbor_ns, harbor_config_script]),
+                ResourceOptions(
+                    depends_on=[
+                        self.harbor,
+                        harbor_admin_secret,
+                        harbor_config_script,
+                        harbor_robot_secret,
+                    ],
+                    # The job has a fixed name, so the old one must be deleted
+                    # before its replacement can be created
+                    delete_before_replace=True,
+                ),
             ),
         )
 
