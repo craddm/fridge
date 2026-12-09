@@ -1,3 +1,5 @@
+import hashlib
+
 import pulumi
 from pulumi import ComponentResource, Output, ResourceOptions
 from pulumi_kubernetes.batch.v1 import (
@@ -54,7 +56,10 @@ class SeaweedConfigJob(ComponentResource):
                 echo "Creating bucket: $b"
                 i=0
                 while :; do
+                    # Timeouts stop curl hanging forever if the gateway accepts the connection but
+                    # never answers (e.g. filer not ready yet), or if packets are silently dropped
                     code=$(curl -s -o /tmp/response.txt -w '%{http_code}' -X PUT \\
+                        --connect-timeout 5 --max-time 30 \\
                         --cacert /tmp/ca/ca.crt \\
                         --aws-sigv4 "aws:amz:us-east-1:s3" \\
                         --user "$S3_ACCESS_KEY:$S3_SECRET_KEY" \\
@@ -119,11 +124,17 @@ class SeaweedConfigJob(ComponentResource):
             ),
             spec=JobSpecArgs(
                 backoff_limit=2,
-                ttl_seconds_after_finished=3600,
                 template=PodTemplateSpecArgs(
                     metadata=ObjectMetaArgs(
-                        # This ensures the generated Pods actually get the label
                         labels={"app": "seaweedfs-config-job"},
+                        # The script lives in a ConfigMap, so editing it would not otherwise
+                        # change the Job. The pod template is immutable, so a new checksum
+                        # makes Pulumi replace the Job and run the script again.
+                        annotations={
+                            "checksum/setup-script": hashlib.sha256(
+                                setup_sh.encode()
+                            ).hexdigest(),
+                        },
                     ),
                     spec=PodSpecArgs(
                         # Only talks to the S3 gateway, never the Kubernetes API
@@ -219,6 +230,8 @@ class SeaweedConfigJob(ComponentResource):
             ),
             opts=ResourceOptions.merge(
                 child_opts,
-                ResourceOptions(depends_on=[args.seaweedfs]),
+                ResourceOptions(
+                    depends_on=[args.seaweedfs], delete_before_replace=True
+                ),
             ),
         )
