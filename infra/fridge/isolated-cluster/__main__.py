@@ -227,6 +227,7 @@ resources = [
     argo_workflows,
     block_storage,
     storage_classes,
+    seaweedfs_config,
 ]
 
 network_policies = components.NetworkPolicies(
